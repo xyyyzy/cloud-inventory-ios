@@ -874,7 +874,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         showServerSettings()
     }
 
-    private func showServerSettings() {
+    @objc private func showServerSettings() {
         let current = normalize(activeURL.isEmpty ? Const.defaultServer : activeURL)
         let alert = UIAlertController(
             title: "服务器地址",
