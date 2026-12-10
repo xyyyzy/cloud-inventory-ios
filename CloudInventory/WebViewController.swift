@@ -1,8 +1,9 @@
 import UIKit
 import WebKit
 import Network
+import LocalAuthentication
 
-/// 云端库存 iOS 壳：WKWebView + 品牌闪屏 + 外网自动重连，行为对齐安卓 app.20。
+/// 云端库存 iOS 壳：WKWebView + 品牌闪屏 + 外网自动重连 + 缩放锁定 + 生物识别门禁。
 final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate,
     WKScriptMessageHandler, UIScrollViewDelegate {
 
@@ -10,23 +11,40 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         static let defaultServer = "https://31845956.xyz:8889"
         static let serverKey = "server_url"
         static let publicKey = "public_url"
-        static let probeTimeout: TimeInterval = 1.5
+        static let probeTimeout: TimeInterval = 2.5
         static let maxRetries = 6
         static let retryDelays: [TimeInterval] = [1.2, 2.5, 5, 10, 20, 30]
         static let brandFile = "brand-logo.img"
+        static let brandNameKey = "brand_name_cache"
+        static let brandSubKey = "brand_sub_cache"
+        static let versionNoticeKey = "version_notice_shown"
+        static let faceIDKey = "faceid_enabled"
+        static let configTTL: TimeInterval = 300
+        static let silentProbeInterval: TimeInterval = 3
+        static let relockInterval: TimeInterval = 60
         static let navy = UIColor(hex: "0B1424")
     }
 
+    private struct PublicConfig {
+        var name = ""
+        var sub = ""
+        var logo: Data?
+        var iosVersion = ""
+    }
+
     private let defaults = UserDefaults.standard
+    private let prober = TrustProbeSession()
+
     private var webView: WKWebView!
     private var topBar: UIView!
     private var titleLabel: UILabel!
     private var backButton: UIButton!
-    private var refreshButton: UIButton!
-    private var serverButton: UIButton!
+    private var menuButton: UIButton!
     private var progressView: UIProgressView!
+    private var refreshControl: UIRefreshControl!
 
     private var splash: SplashView?
+    private var lockView: UIVisualEffectView?
     private var panel: UIView!
     private var panelTitle: UILabel!
     private var panelDetail: UILabel!
@@ -35,6 +53,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     private var activeURL = ""
     private var attempted: [String] = []
     private var retryAttempt = 0
+    private var lastErrorCode = 0
     private var retryWork: DispatchWorkItem?
     private var networkWork: DispatchWorkItem?
     private var probeToken = 0
@@ -46,13 +65,20 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     private var monitor: NWPathMonitor?
     private var progressObservation: NSKeyValueObservation?
 
-    private lazy var probeSession: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = Const.probeTimeout
-        config.timeoutIntervalForResource = 4
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: config)
-    }()
+    private var configCache: PublicConfig?
+    private var lastConfigFetch: Date?
+    private var pendingVersionNotice: String?
+    private var lastSilentProbe: Date?
+    private var authenticating = false
+    private var lastUnlockedAt: Date?
+
+    private var localVersion: String? {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+    }
+
+    private var localBuild: String? {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String
+    }
 
     override var preferredStatusBarStyle: UIStatusBarStyle {
         if !splashHidden { return .lightContent }
@@ -65,10 +91,34 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         buildInterface()
         buildWebView()
         buildPanel()
+        buildLockView()
         buildSplashOverlay()
+        registerNotifications()
         loadCachedBrand()
         startNetworkMonitor()
         autoConnect()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        progressObservation?.invalidate()
+        monitor?.cancel()
+        retryWork?.cancel()
+        networkWork?.cancel()
+        prober.session.invalidateAndCancel()
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "bridge")
+    }
+
+    private func registerNotifications() {
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(keyboardChanged(_:)),
+            name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appWillEnterForeground),
+            name: UIApplication.willEnterForegroundNotification, object: nil)
     }
 
     // MARK: - 界面
@@ -94,13 +144,10 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             UILongPressGestureRecognizer(target: self, action: #selector(longPressTitle)))
         topBar.addSubview(titleLabel)
 
-        refreshButton = barButton("刷新", size: 13)
-        refreshButton.addTarget(self, action: #selector(onRefreshTapped), for: .touchUpInside)
-        topBar.addSubview(refreshButton)
-
-        serverButton = barButton("服务器", size: 13)
-        serverButton.addTarget(self, action: #selector(showServerSettings), for: .touchUpInside)
-        topBar.addSubview(serverButton)
+        menuButton = barButton("⋯", size: 22)
+        menuButton.accessibilityLabel = "更多"
+        menuButton.addTarget(self, action: #selector(showMenu(_:)), for: .touchUpInside)
+        topBar.addSubview(menuButton)
 
         progressView = UIProgressView(progressViewStyle: .bar)
         progressView.translatesAutoresizingMaskIntoConstraints = false
@@ -121,14 +168,12 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
             titleLabel.leadingAnchor.constraint(equalTo: backButton.trailingAnchor, constant: 2),
             titleLabel.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: menuButton.leadingAnchor, constant: -8),
 
-            serverButton.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -4),
-            serverButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            serverButton.heightAnchor.constraint(equalToConstant: 44),
-
-            refreshButton.trailingAnchor.constraint(equalTo: serverButton.leadingAnchor, constant: -2),
-            refreshButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            refreshButton.heightAnchor.constraint(equalToConstant: 44),
+            menuButton.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -4),
+            menuButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+            menuButton.widthAnchor.constraint(equalToConstant: 44),
+            menuButton.heightAnchor.constraint(equalToConstant: 44),
 
             progressView.topAnchor.constraint(equalTo: topBar.bottomAnchor),
             progressView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -155,7 +200,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         config.mediaTypesRequiringUserActionForPlayback = []
 
         let controller = WKUserContentController()
-        controller.add(self, name: "bridge")
+        controller.add(WeakBridge(self), name: "bridge")
         controller.addUserScript(WKUserScript(
             source: Self.bridgeScript,
             injectionTime: .atDocumentStart,
@@ -167,12 +212,18 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         webView.backgroundColor = .white
         webView.isOpaque = true
         webView.allowsBackForwardNavigationGestures = true
-        // 固定缩放：关掉捏合手势并把 zoomScale 锁在 1.0，网页视觉比例不再被手势改变
-        webView.scrollView.pinchGestureRecognizer?.isEnabled = false
-        webView.scrollView.delegate = self
         webView.navigationDelegate = self
         webView.uiDelegate = self
+        // 固定缩放：关掉捏合手势并把 zoomScale 锁在 1.0，页面视觉比例不再被手势改变
+        webView.scrollView.pinchGestureRecognizer?.isEnabled = false
+        webView.scrollView.delegate = self
+        webView.scrollView.alwaysBounceVertical = true
         view.addSubview(webView)
+
+        refreshControl = UIRefreshControl()
+        refreshControl.tintColor = UIColor(hex: "38BDF8")
+        refreshControl.addTarget(self, action: #selector(onPullRefresh), for: .valueChanged)
+        webView.scrollView.refreshControl = refreshControl
 
         NSLayoutConstraint.activate([
             webView.topAnchor.constraint(equalTo: progressView.bottomAnchor),
@@ -262,6 +313,59 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         ])
     }
 
+    private func buildLockView() {
+        let effect = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterialDark))
+        effect.translatesAutoresizingMaskIntoConstraints = false
+        effect.isHidden = true
+        view.addSubview(effect)
+        lockView = effect
+
+        let icon = UIImageView(image: UIImage(systemName: "lock.shield.fill"))
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.tintColor = .white
+        icon.contentMode = .scaleAspectFit
+        effect.contentView.addSubview(icon)
+
+        let tip = UILabel()
+        tip.translatesAutoresizingMaskIntoConstraints = false
+        tip.text = "云端库存已锁定"
+        tip.textColor = .white
+        tip.font = .boldSystemFont(ofSize: 17)
+        tip.textAlignment = .center
+        effect.contentView.addSubview(tip)
+
+        let unlock = UIButton(type: .system)
+        unlock.translatesAutoresizingMaskIntoConstraints = false
+        unlock.setTitle("点击解锁", for: .normal)
+        unlock.setTitleColor(.white, for: .normal)
+        unlock.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
+        unlock.backgroundColor = UIColor(white: 1, alpha: 0.16)
+        unlock.layer.cornerRadius = 20
+        unlock.layer.cornerCurve = .continuous
+        unlock.contentEdgeInsets = UIEdgeInsets(top: 0, left: 22, bottom: 0, right: 22)
+        unlock.addTarget(self, action: #selector(unlockTapped), for: .touchUpInside)
+        effect.contentView.addSubview(unlock)
+
+        NSLayoutConstraint.activate([
+            effect.topAnchor.constraint(equalTo: view.topAnchor),
+            effect.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            effect.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            effect.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            icon.centerXAnchor.constraint(equalTo: effect.contentView.centerXAnchor),
+            icon.centerYAnchor.constraint(equalTo: effect.contentView.centerYAnchor, constant: -46),
+            icon.widthAnchor.constraint(equalToConstant: 56),
+            icon.heightAnchor.constraint(equalToConstant: 56),
+
+            tip.topAnchor.constraint(equalTo: icon.bottomAnchor, constant: 14),
+            tip.centerXAnchor.constraint(equalTo: effect.contentView.centerXAnchor),
+
+            unlock.topAnchor.constraint(equalTo: tip.bottomAnchor, constant: 22),
+            unlock.centerXAnchor.constraint(equalTo: effect.contentView.centerXAnchor),
+            unlock.heightAnchor.constraint(equalToConstant: 40),
+        ])
+    }
+
     private func buildSplashOverlay() {
         let splash = SplashView(frame: .zero)
         splash.translatesAutoresizingMaskIntoConstraints = false
@@ -281,10 +385,22 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         guard !splashHidden else { return }
         splashHidden = true
         setNeedsStatusBarAppearanceUpdate()
+        flushVersionNotice()
         guard let splash = splash else { return }
+        splash.spinner.stopAnimating()
         UIView.animate(withDuration: 0.25, animations: { splash.alpha = 0 }) { _ in
             splash.removeFromSuperview()
         }
+    }
+
+    // MARK: - 键盘避让
+
+    @objc private func keyboardChanged(_ note: Notification) {
+        guard let frame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?
+            .cgRectValue else { return }
+        let overlap = max(0, view.bounds.maxY - view.convert(frame, from: nil).minY)
+        webView.scrollView.contentInset.bottom = overlap
+        webView.scrollView.verticalScrollIndicatorInsets.bottom = overlap
     }
 
     // MARK: - 地址与探测
@@ -328,18 +444,45 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         return list
     }
 
-    private func probe(_ base: String) -> Bool {
-        guard let url = URL(string: base + "/api/health") else { return false }
+    /// 健康探测：并发执行，首个返回 200 的地址立即胜出，不再逐个串行等待。
+    private func probe(_ base: String, completion: @escaping (Bool) -> Void) {
+        guard let url = URL(string: base + "/api/health") else { completion(false); return }
         var request = URLRequest(url: url)
         request.timeoutInterval = Const.probeTimeout
-        let semaphore = DispatchSemaphore(value: 0)
-        var healthy = false
-        probeSession.dataTask(with: request) { _, response, _ in
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        prober.session.dataTask(with: request) { _, response, _ in
+            var healthy = false
             if let http = response as? HTTPURLResponse, http.statusCode == 200 { healthy = true }
-            semaphore.signal()
+            DispatchQueue.main.async { completion(healthy) }
         }.resume()
-        _ = semaphore.wait(timeout: .now() + 2.5)
-        return healthy
+    }
+
+    private func probeCandidates(_ list: [String], token: Int, completion: @escaping (String?) -> Void) {
+        guard !list.isEmpty else { completion(nil); return }
+        var pending = list.count
+        var answered = false
+        var winner: String?
+
+        func finish(_ value: String?) {
+            guard !answered else { return }
+            answered = true
+            guard token == probeToken else { return }
+            completion(value)
+        }
+
+        for base in list {
+            probe(base) { healthy in
+                if healthy, winner == nil {
+                    winner = base
+                    finish(base)
+                    return
+                }
+                pending -= 1
+                if pending == 0, winner == nil {
+                    finish(nil)
+                }
+            }
+        }
     }
 
     private func autoConnect() {
@@ -349,23 +492,13 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         probeToken += 1
         let token = probeToken
         if let splash = splash, !splashHidden { splash.statusLabel.text = "正在连接服务器…" }
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        probeCandidates(list, token: token) { [weak self] hit in
             guard let self = self else { return }
-            var hit: String?
-            for candidate in list {
-                if token != self.probeToken { return }
-                if self.probe(candidate) { hit = candidate; break }
-            }
-            DispatchQueue.main.async {
-                guard token == self.probeToken else { return }
-                if let hit = hit {
-                    self.loadServer(hit)
-                } else {
-                    for candidate in list where !self.attempted.contains(candidate) {
-                        self.attempted.append(candidate)
-                    }
-                    self.scheduleRetry()
-                }
+            if let hit = hit {
+                self.loadServer(hit)
+            } else {
+                self.attempted = list
+                self.scheduleRetry()
             }
         }
     }
@@ -380,7 +513,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         progressView.progress = 0
         if let splash = splash, !splashHidden { splash.statusLabel.text = "正在连接服务器…" }
         webView.load(URLRequest(url: url, timeoutInterval: 20))
-        fetchBrand(value)
+        fetchPublicConfig(base: value, force: configCache == nil)
     }
 
     private func onConnectFailed() {
@@ -411,7 +544,9 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
                  detail: "网络：\(networkLabel())\n第 \(retryAttempt)/\(Const.maxRetries) 次自动重试，"
                     + "\(Int(delay)) 秒后开始。",
                  showActions: false)
-        if let splash = splash, !splashHidden { splash.statusLabel.text = "正在重试（\(retryAttempt)/\(Const.maxRetries)）…" }
+        if let splash = splash, !splashHidden {
+            splash.statusLabel.text = "正在重试（\(retryAttempt)/\(Const.maxRetries)）…"
+        }
         cancelRetry()
         let work = DispatchWorkItem { [weak self] in
             self?.autoConnect()
@@ -457,13 +592,25 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         }
         var detail = "当前网络：\(networkLabel())\n已尝试：\n\(tried.isEmpty ? activeURL : tried)"
         if retryAttempt > 0 { detail += "\n已自动重试 \(retryAttempt) 次仍未连通。" }
-        detail += "\n\n请确认服务器已开机、设备能正常上网；当前版本统一走外网地址。"
+        switch lastErrorCode {
+        case NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasBadDate,
+             NSURLErrorServerCertificateHasUnknownRoot, NSURLErrorServerCertificateNotYetValid:
+            detail += "\n\n服务器证书不受信任：请在 iPhone「设置 → 通用 → 关于本机 → 证书信任设置」"
+                + "里信任服务器证书，或让管理员把服务端换成受信任的 HTTPS 证书。"
+        case NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost:
+            detail += "\n\n设备当前网络不通，请确认已连上可用网络。"
+        case NSURLErrorTimedOut:
+            detail += "\n\n连接超时：服务器可能未开机或当前网络访问不到外网地址。"
+        default:
+            detail += "\n\n请确认服务器已开机、设备能正常上网；当前版本统一走外网地址。"
+        }
         setPanel(title: "连不上服务器", detail: detail, showActions: true)
     }
 
-    // MARK: - 网络切换
+    // MARK: - 网络切换与前后台
 
     private func startNetworkMonitor() {
+        monitor?.cancel()
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self = self else { return }
@@ -499,67 +646,148 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     }
 
     private func silentProbe() {
+        // 节流：短时间内反复切网（地铁、电梯）不重复打探测请求，减少耗电与流量
+        if let last = lastSilentProbe, Date().timeIntervalSince(last) < Const.silentProbeInterval {
+            return
+        }
+        lastSilentProbe = Date()
         let list = candidates()
         probeToken += 1
         let token = probeToken
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let self = self else { return }
-            var healthy = false
-            for candidate in list {
-                if token != self.probeToken { return }
-                if self.probe(candidate) { healthy = true; break }
-            }
-            guard !healthy else { return }
-            DispatchQueue.main.async {
-                guard token == self.probeToken else { return }
-                self.attempted.removeAll()
-                self.scheduleRetry()
-            }
+        probeCandidates(list, token: token) { [weak self] hit in
+            guard let self = self, hit == nil else { return }
+            self.attempted.removeAll()
+            self.scheduleRetry()
         }
     }
 
-    // MARK: - 品牌闪屏
+    @objc private func appDidEnterBackground() {
+        // 进后台不再做任何探测/重试，避免后台唤醒耗电；回前台重新建立监听
+        cancelRetry()
+        networkWork?.cancel()
+        monitor?.cancel()
+        monitor = nil
+        splash?.spinner.stopAnimating()
+    }
 
-    private func fetchBrand(_ base: String) {
+    @objc private func appWillEnterForeground() {
+        startNetworkMonitor()
+        lastSilentProbe = nil
+        applyLockIfNeeded()
+        if !pageLoaded || !panel.isHidden {
+            if retryAttempt == 0 { autoConnect() }
+        } else {
+            silentProbe()
+        }
+    }
+
+    // MARK: - 品牌与版本
+
+    private func brandFileURL() -> URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent(Const.brandFile)
+    }
+
+    private func loadCachedBrand() {
+        if let name = defaults.string(forKey: Const.brandNameKey), !name.isEmpty {
+            splash?.nameLabel.text = name
+        }
+        if let sub = defaults.string(forKey: Const.brandSubKey), !sub.isEmpty {
+            splash?.subLabel.text = sub
+            splash?.subLabel.isHidden = false
+        }
+        guard let file = brandFileURL(),
+              let data = try? Data(contentsOf: file),
+              let image = UIImage(data: data) else { return }
+        splash?.logoView.image = image
+    }
+
+    /// 品牌信息与版本号合并成一次请求，并做 5 分钟缓存：重连时不再重复下载 base64 logo。
+    private func fetchPublicConfig(base: String, force: Bool) {
+        if !force, let cache = configCache, let stamp = lastConfigFetch,
+           Date().timeIntervalSince(stamp) < Const.configTTL {
+            applyPublicConfig(cache)
+            return
+        }
         guard let url = URL(string: base + "/api/system/public") else { return }
         var request = URLRequest(url: url)
         request.timeoutInterval = 4
-        probeSession.dataTask(with: request) { [weak self] data, _, _ in
-            guard let self = self, let data = data else { return }
-            guard let object = try? JSONSerialization.jsonObject(with: data),
-                  let root = object as? [String: Any] else { return }
-            let name = root["brand_name"] as? String ?? ""
-            let sub = root["brand_sub"] as? String ?? ""
-            var logoData: Data?
-            if let logo = root["brand_logo"] as? String,
-               let comma = logo.firstIndex(of: ",") {
-                logoData = Data(base64Encoded: String(logo[logo.index(after: comma)...]))
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        prober.session.dataTask(with: request) { [weak self] data, _, _ in
+            guard let self = self else { return }
+            var config = PublicConfig()
+            if let data = data,
+               let object = try? JSONSerialization.jsonObject(with: data),
+               let root = object as? [String: Any] {
+                config.name = (root["brand_name"] as? String) ?? ""
+                config.sub = (root["brand_sub"] as? String) ?? ""
+                if let logo = root["brand_logo"] as? String, let comma = logo.firstIndex(of: ",") {
+                    config.logo = Data(base64Encoded: String(logo[logo.index(after: comma)...]))
+                }
+                for key in ["ios_version", "ios_latest_version", "app_ios_version"] {
+                    if let raw = root[key] {
+                        let value = (raw as? String) ?? ((raw as? NSNumber)?.stringValue ?? "")
+                        if !value.isEmpty { config.iosVersion = value; break }
+                    }
+                }
             }
             DispatchQueue.main.async {
-                guard let splash = self.splash, !self.splashHidden else { return }
-                if !name.isEmpty { splash.nameLabel.text = name }
-                if !sub.isEmpty {
-                    splash.subLabel.text = sub
-                    splash.subLabel.isHidden = false
-                }
-                if let data = logoData, let image = UIImage(data: data) {
-                    splash.logoView.image = image
-                }
-            }
-            if let data = logoData {
-                let file = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
-                    .appendingPathComponent(Const.brandFile)
-                if let file = file { try? data.write(to: file) }
+                self.configCache = config
+                self.lastConfigFetch = Date()
+                self.applyPublicConfig(config)
             }
         }.resume()
     }
 
-    private func loadCachedBrand() {
-        guard let file = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
-            .appendingPathComponent(Const.brandFile),
-              let data = try? Data(contentsOf: file),
-              let image = UIImage(data: data) else { return }
-        splash?.logoView.image = image
+    private func applyPublicConfig(_ config: PublicConfig) {
+        if let data = config.logo, let file = brandFileURL() {
+            try? data.write(to: file)
+        }
+        if !config.name.isEmpty { defaults.set(config.name, forKey: Const.brandNameKey) }
+        if !config.sub.isEmpty { defaults.set(config.sub, forKey: Const.brandSubKey) }
+        if let splash = splash, !splashHidden {
+            if !config.name.isEmpty { splash.nameLabel.text = config.name }
+            if !config.sub.isEmpty {
+                splash.subLabel.text = config.sub
+                splash.subLabel.isHidden = false
+            }
+            if let data = config.logo, let image = UIImage(data: data) {
+                splash.logoView.image = image
+            }
+        }
+        guard !config.iosVersion.isEmpty, let local = localVersion,
+              isRemoteNewer(config.iosVersion, than: local) else { return }
+        let shown = defaults.string(forKey: Const.versionNoticeKey) ?? ""
+        if shown != config.iosVersion {
+            defaults.set(config.iosVersion, forKey: Const.versionNoticeKey)
+            pendingVersionNotice = config.iosVersion
+            flushVersionNotice()
+        }
+    }
+
+    private func isRemoteNewer(_ remote: String, than local: String) -> Bool {
+        let remoteParts = remote.split(separator: ".").compactMap { Int($0) }
+        let localParts = local.split(separator: ".").compactMap { Int($0) }
+        guard !remoteParts.isEmpty else { return false }
+        for index in 0..<max(remoteParts.count, localParts.count) {
+            let left = index < remoteParts.count ? remoteParts[index] : 0
+            let right = index < localParts.count ? localParts[index] : 0
+            if left != right { return left > right }
+        }
+        return false
+    }
+
+    private func flushVersionNotice() {
+        guard splashHidden, let version = pendingVersionNotice,
+              presentedViewController == nil else { return }
+        pendingVersionNotice = nil
+        let alert = UIAlertController(
+            title: "发现新版本 \(version)",
+            message: "当前安装的是 \(localVersion ?? "-")（build \(localBuild ?? "-")）。"
+                + "iOS 版不支持应用内自动更新，请获取新包后重新签名安装。",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "知道了", style: .default))
+        present(alert, animated: true)
     }
 
     private func applyTheme(dark: Bool) {
@@ -569,20 +797,66 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         let textColor = dark ? UIColor.white : UIColor(hex: "0F172A")
         titleLabel.textColor = textColor
         backButton.setTitleColor(textColor, for: .normal)
-        refreshButton.setTitleColor(textColor, for: .normal)
-        serverButton.setTitleColor(textColor, for: .normal)
+        menuButton.setTitleColor(textColor, for: .normal)
         webView.backgroundColor = dark ? UIColor(hex: "141414") : .white
         UIView.animate(withDuration: 0.2) { self.view.backgroundColor = barColor }
         setNeedsStatusBarAppearanceUpdate()
     }
 
-    // MARK: - 操作
+    // MARK: - 菜单
+
+    @objc private func showMenu(_ sender: UIView) {
+        let sheet = UIAlertController(title: "更多操作", message: nil, preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "重新加载页面", style: .default) { [weak self] _ in
+            self?.reloadPage()
+        })
+        sheet.addAction(UIAlertAction(title: "服务器地址", style: .default) { [weak self] _ in
+            self?.showServerSettings()
+        })
+        sheet.addAction(UIAlertAction(title: "导出 PDF 分享", style: .default) { [weak self] _ in
+            self?.exportPDF()
+        })
+        let faceTitle = defaults.bool(forKey: Const.faceIDKey) ? "关闭面容解锁" : "开启面容解锁"
+        sheet.addAction(UIAlertAction(title: faceTitle, style: .default) { [weak self] _ in
+            self?.toggleFaceLock()
+        })
+        sheet.addAction(UIAlertAction(title: "清除缓存与登录状态", style: .destructive) { [weak self] _ in
+            self?.clearCacheAndReload()
+        })
+        sheet.addAction(UIAlertAction(title: "关于", style: .default) { [weak self] _ in
+            self?.showAbout()
+        })
+        sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = sender
+            popover.sourceRect = sender.bounds
+            popover.permittedArrowDirections = [.up, .down]
+        }
+        present(sheet, animated: true)
+    }
 
     @objc private func goBack() {
-        if webView.canGoBack { webView.goBack() }
+        if webView.canGoBack {
+            webView.goBack()
+        }
+        refreshControl.endRefreshing()
+    }
+
+    @objc private func onPullRefresh() {
+        if !panel.isHidden {
+            retryAttempt = 0
+            autoConnect()
+            refreshControl.endRefreshing()
+        } else {
+            webView.reload()
+        }
     }
 
     @objc private func onRefreshTapped() {
+        reloadPage()
+    }
+
+    @objc private func reloadPage() {
         if !panel.isHidden {
             retryAttempt = 0
             autoConnect()
@@ -600,7 +874,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         showServerSettings()
     }
 
-    @objc private func showServerSettings() {
+    private func showServerSettings() {
         let current = normalize(activeURL.isEmpty ? Const.defaultServer : activeURL)
         let alert = UIAlertController(
             title: "服务器地址",
@@ -646,7 +920,95 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         present(alert, animated: true)
     }
 
-    // MARK: - 打印
+    private func showAbout() {
+        let version = localVersion ?? "-"
+        let build = localBuild ?? "-"
+        let server = activeURL.isEmpty ? Const.defaultServer : activeURL
+        showSimpleAlert("关于云端库存",
+                        "版本 \(version)（build \(build)）\n服务器：\(server)\n\n"
+                            + "由 GitHub Actions 编译的未签名包，安装前需自行签名。")
+    }
+
+    private func clearCacheAndReload() {
+        refreshControl.endRefreshing()
+        let store = WKWebsiteDataStore.default()
+        store.removeData(
+            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+            modifiedSince: Date(timeIntervalSince1970: 0)
+        ) { [weak self] in
+            URLCache.shared.removeAllCachedResponses()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.configCache = nil
+                self.lastConfigFetch = nil
+                self.retryAttempt = 0
+                self.autoConnect()
+            }
+        }
+    }
+
+    // MARK: - 生物识别门禁
+
+    @objc private func unlockTapped() {
+        authenticate()
+    }
+
+    private func toggleFaceLock() {
+        if defaults.bool(forKey: Const.faceIDKey) {
+            defaults.set(false, forKey: Const.faceIDKey)
+            lockView?.isHidden = true
+            showSimpleAlert("已关闭面容解锁", "下次进入不再要求验证。")
+            return
+        }
+        let context = LAContext()
+        context.localizedFallbackTitle = "使用密码"
+        var authError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) else {
+            showSimpleAlert("无法开启", "这台设备没有可用的面容、指纹或密码验证。")
+            return
+        }
+        context.evaluatePolicy(.deviceOwnerAuthentication,
+                               localizedReason: "开启面容解锁，保护库存数据") { [weak self] ok, _ in
+            DispatchQueue.main.async {
+                guard let self = self, ok else { return }
+                self.defaults.set(true, forKey: Const.faceIDKey)
+                self.lastUnlockedAt = Date()
+                self.showSimpleAlert("已开启面容解锁", "再次进入 App 需要面容验证。")
+            }
+        }
+    }
+
+    private func applyLockIfNeeded() {
+        guard defaults.bool(forKey: Const.faceIDKey), let lock = lockView else { return }
+        let elapsed = Date().timeIntervalSince(lastUnlockedAt ?? Date(timeIntervalSince1970: 0))
+        guard elapsed > Const.relockInterval else { return }
+        lock.isHidden = false
+        authenticate()
+    }
+
+    private func authenticate() {
+        guard !authenticating else { return }
+        let context = LAContext()
+        context.localizedFallbackTitle = "使用密码"
+        var authError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) else {
+            lockView?.isHidden = true
+            return
+        }
+        authenticating = true
+        context.evaluatePolicy(.deviceOwnerAuthentication,
+                               localizedReason: "解锁云端库存") { [weak self] ok, _ in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.authenticating = false
+                guard ok else { return }
+                self.lastUnlockedAt = Date()
+                self.lockView?.isHidden = true
+            }
+        }
+    }
+
+    // MARK: - 打印与 PDF
 
     private func printHTML(_ html: String) {
         let formatter = UIMarkupTextPrintFormatter(markupText: html)
@@ -657,6 +1019,40 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         controller.printInfo = info
         controller.printFormatter = formatter
         controller.present(from: view.bounds, in: view, animated: true, completionHandler: nil)
+    }
+
+    private func exportPDF() {
+        guard webView != nil, pageLoaded else {
+            showSimpleAlert("暂时无法导出", "页面还没加载完成，稍后再试。")
+            return
+        }
+        let config = WKPDFConfiguration()
+        webView.createPDF(configuration: config) { [weak self] result in
+            guard let self = self else { return }
+            switch result {
+            case .success(let data):
+                let formatter = DateFormatter()
+                formatter.dateFormat = "yyyyMMdd-HHmm"
+                let name = "云端库存-\(formatter.string(from: Date())).pdf"
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+                do {
+                    try data.write(to: url)
+                } catch {
+                    self.showSimpleAlert("导出失败", error.localizedDescription)
+                    return
+                }
+                let activity = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+                if let popover = activity.popoverPresentationController {
+                    popover.sourceView = self.view
+                    popover.sourceRect = CGRect(
+                        x: self.view.bounds.midX, y: self.view.bounds.midY, width: 0, height: 0)
+                    popover.permittedArrowDirections = []
+                }
+                self.present(activity, animated: true)
+            case .failure(let error):
+                self.showSimpleAlert("导出失败", error.localizedDescription)
+            }
+        }
     }
 
     // MARK: - 缩放锁定
@@ -679,6 +1075,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         progressView.progress = 1
         progressView.isHidden = true
+        refreshControl.endRefreshing()
         guard let current = webView.url?.absoluteString else { return }
         if !mainFrameFailed, !activeURL.isEmpty, current.hasPrefix(activeURL) {
             pageLoaded = true
@@ -701,9 +1098,11 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
     private func handleLoadError(_ error: Error) {
         progressView.isHidden = true
+        refreshControl.endRefreshing()
         let nsError = error as NSError
         if nsError.code == NSURLErrorCancelled { return }
         pageLoaded = false
+        lastErrorCode = nsError.code
         onConnectFailed()
     }
 
@@ -791,13 +1190,43 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             break
         }
     }
+}
 
-    deinit {
-        progressObservation?.invalidate()
-        monitor?.cancel()
-        retryWork?.cancel()
-        networkWork?.cancel()
-        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "bridge")
+// MARK: - 弱引用桥接（避免 WKUserContentController 与控制器互相持有造成的泄漏）
+
+private final class WeakBridge: NSObject, WKScriptMessageHandler {
+    private weak var target: WKScriptMessageHandler?
+
+    init(_ target: WKScriptMessageHandler) {
+        self.target = target
+    }
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+// MARK: - 健康探测会话（自签证书也能判定服务器是否在线，避免把证书问题误报成"连不上"）
+
+private final class TrustProbeSession: NSObject, URLSessionDelegate {
+    lazy var session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 2.5
+        config.timeoutIntervalForResource = 5
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }()
+
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition,
+                                                  URLCredential?) -> Void) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let trust = challenge.protectionSpace.serverTrust else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        completionHandler(.useCredential, URLCredential(trust: trust))
     }
 }
 
