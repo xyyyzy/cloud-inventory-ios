@@ -1,0 +1,64 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: List scheme
+        run: xcodebuild -project CloudInventory.xcodeproj -list
+
+      - name: Build (no code signing)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project CloudInventory.xcodeproj \
+            -scheme CloudInventory \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            build 2>&1 | tee build.log | tail -n 60
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: Package IPA
+        run: |
+          set -uo pipefail
+          APP="build/Build/Products/Release-iphoneos/CloudInventory.app"
+          if [ ! -d "$APP" ]; then echo "app not found: $APP"; ls -R build/Build/Products || true; exit 1; fi
+          ls -l "$APP/CloudInventory"
+          rm -rf dist && mkdir -p dist/Payload
+          cp -R "$APP" dist/Payload/
+          ( cd dist && zip -qry ../CloudInventory-unsigned.ipa Payload )
+          ls -lh CloudInventory-unsigned.ipa
+          unzip -l CloudInventory-unsigned.ipa | head -20
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: CloudInventory-unsigned-ipa
+          path: CloudInventory-unsigned.ipa
+          if-no-files-found: error
