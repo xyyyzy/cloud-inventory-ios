@@ -4,7 +4,7 @@ import Network
 
 /// 云端库存 iOS 壳：WKWebView + 品牌闪屏 + 外网自动重连，行为对齐安卓 app.20。
 final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate,
-    WKScriptMessageHandler {
+    WKScriptMessageHandler, UIScrollViewDelegate {
 
     private enum Const {
         static let defaultServer = "https://31845956.xyz:8889"
@@ -167,6 +167,9 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         webView.backgroundColor = .white
         webView.isOpaque = true
         webView.allowsBackForwardNavigationGestures = true
+        // 固定缩放：关掉捏合手势并把 zoomScale 锁在 1.0，网页视觉比例不再被手势改变
+        webView.scrollView.pinchGestureRecognizer?.isEnabled = false
+        webView.scrollView.delegate = self
         webView.navigationDelegate = self
         webView.uiDelegate = self
         view.addSubview(webView)
@@ -654,6 +657,16 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         controller.printInfo = info
         controller.printFormatter = formatter
         controller.present(from: view.bounds, in: view, animated: true, completionHandler: nil)
+    }
+
+    // MARK: - 缩放锁定
+
+    /// 返回 nil 表示内部滚动视图不允许任何缩放（双指捏合、双击放大一并失效）。
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { nil }
+
+    /// 兜底：网页若通过脚本改过 zoomScale，立即拉回 1.0。
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        if scrollView.zoomScale != 1.0 { scrollView.zoomScale = 1.0 }
     }
 
     // MARK: - WKNavigationDelegate
